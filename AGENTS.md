@@ -3,7 +3,7 @@
 Crawl4AI proxy strategy (`ProxyHatStrategy`) that gives each crawl a ProxyHat residential proxy.
 
 - Package: `crawl4ai-proxyhat` (import `crawl4ai_proxyhat`), Python, source in `src/crawl4ai_proxyhat/`.
-- Gateway: `gate.proxyhat.com` - HTTP proxy on port 8080, SOCKS5 on 1080 (use `socks5h`, DNS resolved at the gateway).
+- Gateway: `gate.proxyhat.com` - HTTP proxy on port 8080, SOCKS5 on 1080 (use socks5h:// where the client supports it (Chromium/Playwright/Puppeteer don't — use http://)).
 - Session default: rotating; sticky only via `proxy_session_id`.
 
 ## Config
