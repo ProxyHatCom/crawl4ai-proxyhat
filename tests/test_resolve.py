@@ -5,12 +5,15 @@ import pytest
 from crawl4ai_proxyhat import resolve_credentials
 
 
-def _sub_user(uuid, proxy_username, *, name=None, traffic_limit=0, used_traffic=0, suspended_at=None):
+def _sub_user(
+    uuid, proxy_username, *, name=None, traffic_limit=0, is_traffic_limited=False, used_traffic=0, suspended_at=None
+):
     return SimpleNamespace(
         uuid=uuid,
         name=name,
         proxy_username=proxy_username,
         proxy_password="pw-" + uuid,
+        is_traffic_limited=is_traffic_limited,
         traffic_limit=traffic_limit,
         used_traffic=used_traffic,
         suspended_at=suspended_at,
@@ -51,7 +54,9 @@ class TestApiKeyResolution:
         for var in ("PROXYHAT_USERNAME", "PROXYHAT_PASSWORD", "PROXYHAT_SUBUSER"):
             monkeypatch.delenv(var, raising=False)
         users = [
-            _sub_user("s", "susp", traffic_limit=100, used_traffic=1, suspended_at="2026-01-01"),
+            _sub_user(
+                "s", "susp", is_traffic_limited=True, traffic_limit=100, used_traffic=1, suspended_at="2026-01-01"
+            ),
             _sub_user("g", "good", traffic_limit=0, used_traffic=9),
         ]
         _patch_sdk(monkeypatch, users)
@@ -61,8 +66,8 @@ class TestApiKeyResolution:
         for var in ("PROXYHAT_USERNAME", "PROXYHAT_PASSWORD", "PROXYHAT_SUBUSER"):
             monkeypatch.delenv(var, raising=False)
         users = [
-            _sub_user("a", "maxed", traffic_limit=100, used_traffic=100),
-            _sub_user("b", "ok", traffic_limit=100, used_traffic=5),
+            _sub_user("a", "maxed", is_traffic_limited=True, traffic_limit=100, used_traffic=100),
+            _sub_user("b", "ok", is_traffic_limited=True, traffic_limit=100, used_traffic=5),
         ]
         _patch_sdk(monkeypatch, users)
         assert resolve_credentials(api_key="ph_key") == ("ok", "pw-b")
@@ -80,7 +85,7 @@ class TestApiKeyResolution:
     def test_raises_when_no_usable(self, monkeypatch):
         for var in ("PROXYHAT_USERNAME", "PROXYHAT_PASSWORD", "PROXYHAT_SUBUSER"):
             monkeypatch.delenv(var, raising=False)
-        users = [_sub_user("x", "x", traffic_limit=100, used_traffic=100)]
+        users = [_sub_user("x", "x", is_traffic_limited=True, traffic_limit=100, used_traffic=100)]
         _patch_sdk(monkeypatch, users)
         with pytest.raises(ValueError, match="no usable sub-user"):
             resolve_credentials(api_key="ph_key")

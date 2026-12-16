@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crawl4ai-proxyhat"
-version = "0.1.1"
+version = "0.1.2"
 description = "ProxyHat residential proxies for Crawl4AI — rotation, geo-targeting, and sticky sessions via the proxy rotation strategy."
 readme = "README.md"
 license = "MIT"
@@ -33,7 +33,7 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP",
     "Typing :: Typed",
 ]
-dependencies = ["proxyhat>=0.2.0"]
+dependencies = ["proxyhat>=0.2.0,<1.0"]
 
 [project.urls]
 Homepage = "https://proxyhat.com"
@@ -43,7 +43,7 @@ Repository = "https://github.com/ProxyHatCom/crawl4ai-proxyhat"
 [project.optional-dependencies]
 # Crawl4AI is optional at install time: the package builds ProxyHat ProxyConfigs
 # against its documented API and only needs the real thing to actually crawl.
-crawl4ai = ["crawl4ai>=0.5"]
+crawl4ai = ["crawl4ai>=0.5,<1.0"]
 dev = ["pytest>=7.0", "pytest-asyncio>=0.21", "ruff>=0.4"]
 
 [tool.hatch.build.targets.wheel]
