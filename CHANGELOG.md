@@ -4,7 +4,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [0.2.0] - 2026-12-16
 
-- Pin `proxyhat>=0.2.0,<0.3`. Skipping `provisioning` sub-users in auto-pick takes effect only with `proxyhat>=0.3`; 0.2.x `SubUser` drops that field, so the check is a no-op there (suspended / non-active / traffic-limit filters work with 0.2.x).
+- Requires `proxyhat>=0.3.0,<0.4`. The SDK now returns `socks5h://` for SOCKS5, so hostnames resolve at the gateway; auto-pick also skips `provisioning` sub-users.
+- Requires Python 3.10+ (the `proxyhat` SDK 0.3 dropped 3.9).
 ### Fixed
 - Sub-user auto-pick now only considers `lifecycle_status == "active"` sub-users, skips `provisioning` ones, and treats a traffic cap as binding only when `is_traffic_limited` is set (`traffic_limit == 0` on a limited sub-user means no traffic, never unlimited).
 - `city` without `region` now raises a clear `ValueError` instead of building a username the gateway cannot resolve.
