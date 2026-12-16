@@ -14,11 +14,17 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: write # keepalive step below re-enables this workflow
 
 jobs:
   compat:
     runs-on: ubuntu-latest
     steps:
+      - name: Keepalive (re-enable this workflow so GitHub does not auto-disable it after 60 days of inactivity)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/compat.yml/enable"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

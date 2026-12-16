@@ -149,3 +149,9 @@ class TestCredentialResolution:
         cfg = await strategy.get_next_proxy()
         assert cfg.username == "good-country-us"
         assert cfg.password == "pw"
+
+
+def test_city_without_region_raises_at_construction():
+    with pytest.raises(ValueError, match="region"):
+        make_strategy(city="los_angeles")
+    make_strategy(region="california", city="los_angeles")  # valid pair builds

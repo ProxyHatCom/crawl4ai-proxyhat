@@ -30,7 +30,7 @@ from proxyhat import (
 from proxyhat.connection import ProxyProtocol
 
 from crawl4ai_proxyhat._compat import ProxyConfig, ProxyRotationStrategy
-from crawl4ai_proxyhat._resolve import resolve_credentials
+from crawl4ai_proxyhat._resolve import require_region_for_city, resolve_credentials
 
 
 def _ttl_token(ttl: int | None) -> str | None:
@@ -68,6 +68,7 @@ def _build_proxy_config(
     Targeting and stickiness live in the gateway *username*; the sub-user
     password and gateway host/port are constant.
     """
+    require_region_for_city(targeting.get("region"), targeting.get("city"))
     user = build_proxy_username(
         username,
         country=targeting.get("country"),
@@ -154,6 +155,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         filter: str | None = None,
         sticky_ttl: str = "30m",
     ) -> None:
+        require_region_for_city(region, city)
         self._username = username
         self._password = password
         self._protocol: ProxyProtocol = protocol

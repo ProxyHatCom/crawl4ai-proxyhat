@@ -13,7 +13,7 @@ Route [Crawl4AI](https://github.com/unclecode/crawl4ai) crawls through [ProxyHat
 
 ## Why
 
-Crawling at scale from datacenter IPs gets you blocked and rate-limited. This package plugs ProxyHat's residential IPs (50M+ across 148+ countries) into Crawl4AI through its first-class `ProxyConfig` and `ProxyRotationStrategy` APIs — a fresh IP per browser context by default, and one pinned IP per Crawl4AI proxy session when you want it. No fork, no boilerplate.
+Crawling at scale from datacenter IPs gets you blocked and rate-limited. This package plugs ProxyHat's residential IPs (50M+ across 195+ countries) into Crawl4AI through its first-class `ProxyConfig` and `ProxyRotationStrategy` APIs — a fresh IP per browser context by default, and one pinned IP per Crawl4AI proxy session when you want it. No fork, no boilerplate.
 
 ## Install
 
@@ -82,7 +82,7 @@ strategy = ProxyHatRotationStrategy.from_credentials(
     protocol="http",       # or "socks5"
     country="us",          # ISO code or "any" (default)
     region="california",
-    city="new_york",
+    city="los_angeles",
     filter="high",         # AI IP-quality tier
     sticky_ttl="30m",      # sticky-session lifetime (default "30m")
 )
@@ -107,6 +107,14 @@ run_config = CrawlerRunConfig(
 ```
 
 Targeting and stickiness are both expressed in the gateway *username* using ProxyHat's targeting grammar (built by the official [`proxyhat`](https://pypi.org/project/proxyhat/) SDK); the sub-user password and gateway host/port stay constant. A single ProxyHat gateway fronts the whole residential pool, so there is no external proxy list to round-robin over — `add_proxies()` is a no-op kept for interface compatibility.
+
+## Parallel use
+
+Sticky mode is opt-in here (`proxy_session_id`), and it is the part to watch under concurrency. A sticky `sid` pins one exit IP and saturates at roughly 4-5 parallel tunnels — past that the gateway starts refusing connections. Use a **distinct `proxy_session_id` per worker / parallel crawl** (one per logical user), never one shared id for a whole `arun_many()` batch. For bulk crawling leave `proxy_session_id` unset: the default rotating mode gives a fresh IP per request.
+
+## Docs
+
+Full gateway reference (username grammar, ports, sticky vs rotating, city needs region): <https://docs.proxyhat.com/connecting>. Agent-oriented notes: [AGENTS.md](AGENTS.md).
 
 ## License
 
