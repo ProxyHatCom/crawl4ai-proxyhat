@@ -155,6 +155,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         filter: str | None = None,
         sticky_ttl: str = "30m",
     ) -> None:
+        require_region_for_city(region, city)
         self._username = username
         self._password = password
         self._protocol: ProxyProtocol = protocol

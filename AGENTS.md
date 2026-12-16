@@ -1,9 +1,9 @@
 # AGENTS.md - crawl4ai-proxyhat
 
-Crawl4AI proxy strategy (`ProxyHatStrategy`) that gives each crawl a ProxyHat residential proxy.
+Crawl4AI proxy strategy (`ProxyHatRotationStrategy`) that gives each crawl a ProxyHat residential proxy.
 
 - Package: `crawl4ai-proxyhat` (import `crawl4ai_proxyhat`), Python, source in `src/crawl4ai_proxyhat/`.
-- Gateway: `gate.proxyhat.com` - HTTP proxy on port 8080, SOCKS5 on 1080 (use socks5h:// where the client supports it (Chromium/Playwright/Puppeteer don't — use http://)).
+- Gateway: `gate.proxyhat.com` - HTTP proxy on port 8080, SOCKS5 on 1080 (use `socks5h://` where your client supports it so DNS resolves at the gateway; Chromium-based tools (selenium, nodriver, browser-use, crawl4ai, scrapegraphai) need `http://`).
 - Session default: rotating; sticky only via `proxy_session_id`.
 
 ## Config
@@ -26,3 +26,4 @@ pytest -q
 Do not tag or publish from a feature branch; releases go through the tag-triggered CI workflow.
 
 Docs: <https://docs.proxyhat.com/connecting>
+- Sub-user auto-pick skips suspended and non-`active` sub-users and respects `is_traffic_limited`. Skipping `provisioning` sub-users needs `proxyhat>=0.3` (0.2.x SDKs drop that field); with 0.2.x a just-created sub-user can 401 for a short while.
