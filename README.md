@@ -13,7 +13,7 @@ Route [Crawl4AI](https://github.com/unclecode/crawl4ai) crawls through [ProxyHat
 
 ## Why
 
-Crawling at scale from datacenter IPs gets you blocked and rate-limited. This package plugs ProxyHat's residential IPs (50M+ across 195+ countries) into Crawl4AI through its first-class `ProxyConfig` and `ProxyRotationStrategy` APIs — a fresh IP per browser context by default, and one pinned IP per Crawl4AI proxy session when you want it. No fork, no boilerplate.
+Crawling at scale from datacenter IPs gets you blocked and rate-limited. This package plugs ProxyHat's residential IPs (50M+ across 150+ countries) into Crawl4AI through its first-class `ProxyConfig` and `ProxyRotationStrategy` APIs — a fresh IP per browser context by default, and one pinned IP per Crawl4AI proxy session when you want it. No fork, no boilerplate.
 
 ## Install
 
