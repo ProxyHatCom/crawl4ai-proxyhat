@@ -5,6 +5,8 @@ import base64
 import gc
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -198,6 +200,20 @@ async def test_collecting_a_strategy_inside_the_forwarder_lock_does_not_deadlock
     worker.start()
     assert done.wait(5), "the finalizer blocked on the forwarder lock"
     assert _eventually(lambda: not _is_listening(rotating))
+
+
+def test_an_unclosed_strategy_exits_quietly():
+    script = """
+import asyncio
+from crawl4ai_proxyhat import ProxyHatRotationStrategy
+strat = ProxyHatRotationStrategy("ph-1", "secret")
+asyncio.run(strat.get_next_proxy())
+asyncio.run(strat.get_proxy_for_session("s", ttl=600))
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PROXYHAT_LOCAL_FORWARDER"}
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, env=env)
+    assert done.returncode == 0
+    assert done.stderr == ""
 
 
 @pytest.mark.asyncio

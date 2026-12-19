@@ -112,7 +112,10 @@ class _Reaper:
         """Run ``func(*args)`` on the reaper thread, soon."""
         self._deferred.append((func, args))
         with self._cond:  # reentrant: safe from a finalizer on a thread holding it
-            self._start()
+            try:
+                self._start()
+            except RuntimeError:  # no new threads at interpreter shutdown
+                return
             self._cond.notify()
 
     def _start(self) -> None:
@@ -321,7 +324,10 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
     def _new_finalizer(self) -> weakref.finalize:
         # The collector may run this inside the SDK's (non-reentrant) forwarder
         # lock, so the release itself is left to the reaper thread.
-        return weakref.finalize(self, _reaper.defer, _release_all, self._rotating, self._local, self._retired)
+        finalizer = weakref.finalize(self, _reaper.defer, _release_all, self._rotating, self._local, self._retired)
+        # At interpreter exit the forwarders go down with the process anyway.
+        finalizer.atexit = False
+        return finalizer
 
     def _after_fork(self) -> None:
         if self._pid == os.getpid():
