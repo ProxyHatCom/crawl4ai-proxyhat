@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import socket
 import threading
 
@@ -106,6 +107,66 @@ async def test_expired_session_forwarder_outlives_the_session_for_the_grace_peri
     assert _is_listening(new.server)
 
 
+@pytest.mark.asyncio
+async def test_lapsed_session_nobody_asks_for_again_is_released_on_any_call(monkeypatch):
+    monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 0.0)
+    strat = _strategy()
+    old = await strat.get_proxy_for_session("job-1", ttl=60)
+    proxy, _created, ttl = strat._sessions["job-1"]
+    strat._sessions["job-1"] = (proxy, 0.0, ttl)  # lapse it
+
+    assert strat.get_active_sessions() == {}
+    assert not _is_listening(old.server)
+
+
+@pytest.mark.asyncio
+async def test_lapsed_session_is_released_by_the_timer_without_further_calls(monkeypatch):
+    monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 0.1)
+    strat = _strategy()
+    cfg = await strat.get_proxy_for_session("job-1", ttl=1)
+    await asyncio.sleep(0.7)
+    assert _is_listening(cfg.server)  # session still live
+    await asyncio.sleep(0.8)  # ttl, then the grace, both lapse with no call into the strategy
+    assert not _is_listening(cfg.server)
+    assert strat._sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_close_releases_everything_once_and_spares_shared_forwarders():
+    strat = _strategy(country="us")
+    other = _strategy(country="us")
+    rotating = (await strat.get_next_proxy()).server
+    assert (await other.get_next_proxy()).server == rotating
+    assert _refs_of(rotating) == 2
+    sticky = (await strat.get_proxy_for_session("s")).server
+
+    strat.close()
+    strat.close()
+    await strat.aclose()
+
+    assert _refs_of(rotating) == 1  # still owned by ``other``
+    assert _is_listening(rotating)
+    assert not _is_listening(sticky)
+    assert strat.get_active_sessions() == {}
+
+    again = (await strat.get_next_proxy()).server  # usable after close
+    assert again == rotating
+    assert _refs_of(rotating) == 2
+    strat.close()
+    assert _refs_of(rotating) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_strategy_releases_its_forwarders():
+    strat = _strategy(country="us")
+    rotating = (await strat.get_next_proxy()).server
+    sticky = (await strat.get_proxy_for_session("s", ttl=600)).server
+    del strat
+    gc.collect()
+    assert not _is_listening(rotating)
+    assert not _is_listening(sticky)
+
+
 class _FakeGateway:
     """Accepts one CONNECT, records it, answers 200 and echoes the tunnel."""
 
@@ -128,7 +189,8 @@ class _FakeGateway:
 async def test_sticky_login_reaches_the_gateway(monkeypatch):
     gate = _FakeGateway()
     monkeypatch.setattr(strategy_mod, "_gateway_server", lambda protocol: f"http://127.0.0.1:{gate.port}")
-    cfg = await _strategy(country="de").get_proxy_for_session("s", ttl=1800)
+    strat = _strategy(country="de")  # kept: a dropped strategy stops its forwarders
+    cfg = await strat.get_proxy_for_session("s", ttl=1800)
 
     port = int(cfg.server.rsplit(":", 1)[1])
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
