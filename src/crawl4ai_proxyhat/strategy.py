@@ -26,6 +26,7 @@ directly, for a browser that cannot reach this machine's 127.0.0.1.
 from __future__ import annotations
 
 import asyncio
+import collections
 import heapq
 import itertools
 import math
@@ -97,21 +98,43 @@ class _Reaper:
         self._heap: list[tuple[float, int, weakref.ref, int]] = []
         self._seq = itertools.count()
         self._thread: threading.Thread | None = None
+        # Work handed over from places that must not take the SDK's lock
+        # themselves (a garbage-collector finalizer can run inside it).
+        self._deferred: collections.deque = collections.deque()
 
     def schedule(self, deadline: float, strategy: ProxyHatRotationStrategy, generation: int) -> None:
         with self._cond:
             heapq.heappush(self._heap, (deadline, next(self._seq), weakref.ref(strategy), generation))
-            if self._thread is None or not self._thread.is_alive():  # also after a fork
-                self._thread = threading.Thread(target=self._run, name="crawl4ai-proxyhat-reaper", daemon=True)
-                self._thread.start()
+            self._start()
             self._cond.notify()
+
+    def defer(self, func, *args) -> None:
+        """Run ``func(*args)`` on the reaper thread, soon."""
+        self._deferred.append((func, args))
+        with self._cond:  # reentrant: safe from a finalizer on a thread holding it
+            self._start()
+            self._cond.notify()
+
+    def _start(self) -> None:
+        if self._thread is None or not self._thread.is_alive():  # also after a fork
+            self._thread = threading.Thread(target=self._run, name="crawl4ai-proxyhat-reaper", daemon=True)
+            self._thread.start()
 
     def _run(self) -> None:
         while True:
             with self._cond:
-                while not self._heap or self._heap[0][0] > time.monotonic():
+                while not self._deferred and (not self._heap or self._heap[0][0] > time.monotonic()):
                     self._cond.wait(self._heap[0][0] - time.monotonic() if self._heap else None)
-                _, _, ref, generation = heapq.heappop(self._heap)
+                job = self._deferred.popleft() if self._deferred else None
+                if job is None:
+                    _, _, ref, generation = heapq.heappop(self._heap)
+            if job is not None:
+                try:
+                    job[0](*job[1])
+                except Exception:  # noqa: BLE001 - the reaper must outlive one bad job
+                    pass
+                del job
+                continue
             strategy = ref()
             if strategy is not None:
                 try:
@@ -282,6 +305,8 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         # Earliest moment any session lapses or a retired forwarder's grace ends:
         # until then a sweep has nothing to do and is skipped.
         self._next_due = math.inf
+        # The same, counting only what holds a forwarder: the timer's next target.
+        self._next_wake = math.inf
         self._wake_gen = 0
         self._lock: asyncio.Lock | None = None
         # Guards the bookkeeping above against the reaper thread.
@@ -294,7 +319,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._finalizer = self._new_finalizer()
 
     def _new_finalizer(self) -> weakref.finalize:
-        return weakref.finalize(self, _release_all, self._rotating, self._local, self._retired)
+        # The collector may run this inside the SDK's (non-reentrant) forwarder
+        # lock, so the release itself is left to the reaper thread.
+        return weakref.finalize(self, _reaper.defer, _release_all, self._rotating, self._local, self._retired)
 
     def _after_fork(self) -> None:
         if self._pid == os.getpid():
@@ -310,6 +337,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._retired = []
         self._wake_at = None
         self._next_due = math.inf
+        self._next_wake = math.inf
         self._finalizer = self._new_finalizer()
 
     def _track(self) -> None:
@@ -327,7 +355,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._after_fork()
         with self._state:
             self._sessions.clear()
-            self._finalizer()
+            # Released here and now, not on the reaper; the finalizer is spent.
+            self._finalizer.detach()
+            _release_all(self._rotating, self._local, self._retired)
 
     async def aclose(self) -> None:
         """Async alias of :meth:`close`."""
@@ -435,6 +465,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 if local is not None:
                     self._track()
                     self._local[session_id] = local
+                    self._next_wake = min(self._next_wake, created_at + lifetime)
                     self._schedule(created_at + lifetime)
                 return proxy
 
@@ -463,6 +494,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 retired_at = time.monotonic()
                 self._retired.append((session_id, local, retired_at))
                 self._next_due = min(self._next_due, retired_at + _RETIRED_GRACE)
+                self._next_wake = min(self._next_wake, retired_at + _RETIRED_GRACE)
                 self._schedule(retired_at + _RETIRED_GRACE)
             else:
                 release_local_proxy(local)
@@ -497,6 +529,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 next_due = min(next_due, grace_end)
                 wake = min(wake, grace_end)
             self._next_due = next_due
+            self._next_wake = wake
             self._schedule(wake)
 
     def _schedule(self, deadline: float) -> None:
@@ -520,6 +553,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 return  # superseded by an earlier wake-up
             self._wake_at = None
             self._expire()
+            # A call into the strategy may have swept already and left its next
+            # deadline to this (then pending) wake-up: arm it.
+            self._schedule(self._next_wake)
 
     def get_session_proxy(self, session_id: str) -> ProxyConfig | None:
         """Return the pinned proxy for an existing, unexpired session, else None."""

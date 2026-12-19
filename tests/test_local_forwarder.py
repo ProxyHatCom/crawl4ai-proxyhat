@@ -169,8 +169,55 @@ async def test_a_dropped_strategy_releases_its_forwarders():
     sticky = (await strat.get_proxy_for_session("s", ttl=600)).server
     del strat
     gc.collect()
-    assert not _is_listening(rotating)
-    assert not _is_listening(sticky)
+    assert _eventually(lambda: not _is_listening(rotating) and not _is_listening(sticky))
+
+
+def _eventually(check, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.02)
+    return check()
+
+
+@pytest.mark.asyncio
+async def test_collecting_a_strategy_inside_the_forwarder_lock_does_not_deadlock():
+    strat = _strategy(country="us")
+    rotating = (await strat.get_next_proxy()).server
+    done = threading.Event()
+
+    def collect_under_the_lock():
+        nonlocal strat
+        with forwarder._shared_lock:  # as if the collector ran inside acquire_local_proxy
+            del strat
+            gc.collect()
+        done.set()
+
+    worker = threading.Thread(target=collect_under_the_lock, daemon=True)
+    worker.start()
+    assert done.wait(5), "the finalizer blocked on the forwarder lock"
+    assert _eventually(lambda: not _is_listening(rotating))
+
+
+@pytest.mark.asyncio
+async def test_an_early_sweep_does_not_lose_the_timer(monkeypatch):
+    monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 1.0)
+    strat = _strategy()
+    cfg = await strat.get_proxy_for_session("job-1", ttl=600)
+    pending = strat._wake_at
+    proxy, _created, ttl = strat._sessions["job-1"]
+    # The pin lapsed, the reaper's wake-up is still ahead, and a call sweeps first:
+    strat._sessions["job-1"] = (proxy, time.monotonic() - ttl, ttl)
+    strat._next_due = 0.0
+    strat._wake_at = time.monotonic() + 0.3
+    strategy_mod._reaper.schedule(strat._wake_at + 0.05, strat, strat._wake_gen)
+    assert strat.get_active_sessions() == {}
+    assert strat._wake_at < pending
+    await asyncio.sleep(0.6)  # that wake-up finds nothing due yet
+    assert _is_listening(cfg.server)  # the grace is still running
+    await asyncio.sleep(1.2)  # and the grace's end is still timed, with no call
+    assert not _is_listening(cfg.server)
 
 
 class _FakeGateway:
