@@ -89,13 +89,13 @@ class _Reaper:
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._heap: list[tuple[float, int, weakref.ref]] = []
+        self._heap: list[tuple[float, int, weakref.ref, int]] = []
         self._seq = itertools.count()
         self._thread: threading.Thread | None = None
 
-    def schedule(self, delay: float, strategy: ProxyHatRotationStrategy) -> None:
+    def schedule(self, deadline: float, strategy: ProxyHatRotationStrategy, generation: int) -> None:
         with self._cond:
-            heapq.heappush(self._heap, (time.monotonic() + delay, next(self._seq), weakref.ref(strategy)))
+            heapq.heappush(self._heap, (deadline, next(self._seq), weakref.ref(strategy), generation))
             if self._thread is None or not self._thread.is_alive():  # also after a fork
                 self._thread = threading.Thread(target=self._run, name="crawl4ai-proxyhat-reaper", daemon=True)
                 self._thread.start()
@@ -106,11 +106,11 @@ class _Reaper:
             with self._cond:
                 while not self._heap or self._heap[0][0] > time.monotonic():
                     self._cond.wait(self._heap[0][0] - time.monotonic() if self._heap else None)
-                ref = heapq.heappop(self._heap)[2]
+                _, _, ref, generation = heapq.heappop(self._heap)
             strategy = ref()
             if strategy is not None:
                 try:
-                    strategy._expire()
+                    strategy._wake(generation)
                 except Exception:  # noqa: BLE001 - the reaper must outlive one bad sweep
                     pass
             del strategy
@@ -267,8 +267,12 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         # the rotating login's local forwarder, taken on first use and kept
         # (a list of at most one, so the finalizer below sees it change)
         self._rotating: list[str] = []
-        # forwarders of expired sessions, kept a while for crawls still on them
-        self._retired: list[tuple[str, float]] = []
+        # (session_id, forwarder, retired_at) of expired sessions, kept a while
+        # for crawls still on them
+        self._retired: list[tuple[str, str, float]] = []
+        # the one reaper wake-up this strategy waits for: (deadline, generation)
+        self._wake_at: float | None = None
+        self._wake_gen = 0
         self._lock: asyncio.Lock | None = None
         # Guards the bookkeeping above against the reaper thread.
         self._state = threading.RLock()
@@ -371,7 +375,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 if existing is not None:
                     proxy, created_at, session_ttl = existing
                     effective_ttl = ttl if ttl is not None else session_ttl
-                    if effective_ttl is None or (time.time() - created_at) < effective_ttl:
+                    if effective_ttl is None or (time.monotonic() - created_at) < effective_ttl:
                         return proxy
                     self._drop(session_id, grace=True)
                 self._expire()
@@ -388,12 +392,11 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 )
                 # Expire locally when the gateway does: the TTL in the login.
                 lifetime = _duration_seconds(token)
-                self._sessions[session_id] = (proxy, time.time(), lifetime)
+                self._sessions[session_id] = (proxy, time.monotonic(), lifetime)
                 if local is not None:
                     self._track()
                     self._local[session_id] = local
-                    if lifetime is not None:
-                        _reaper.schedule(lifetime, self)
+                    self._rearm()
                 return proxy
 
     async def release_session(self, session_id: str) -> None:
@@ -406,13 +409,18 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         with self._state:
             self._sessions.pop(session_id, None)
             local = self._local.pop(session_id, None)
+            if not grace:
+                # An explicit release also ends the grace of the id's lapsed forwarders.
+                kept = [entry for entry in self._retired if entry[0] != session_id]
+                for _, server, _ in (entry for entry in self._retired if entry[0] == session_id):
+                    release_local_proxy(server)
+                self._retired[:] = kept
             if local is None:
                 return
             if grace:
                 # The session lapsed, nobody released it: a page may still be loading
                 # through it, and closing the forwarder would cut it off.
-                self._retired.append((local, time.time()))
-                _reaper.schedule(_RETIRED_GRACE, self)
+                self._retired.append((session_id, local, time.monotonic()))
             else:
                 release_local_proxy(local)
 
@@ -423,13 +431,44 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         sessions nobody asks for again do not pile up.
         """
         with self._state:
-            now = time.time()
+            now = time.monotonic()
             for session_id, (_, created_at, session_ttl) in list(self._sessions.items()):
                 if session_ttl is not None and (now - created_at) >= session_ttl:
                     self._drop(session_id, grace=True)
-            cutoff = time.time() - _RETIRED_GRACE
-            while self._retired and self._retired[0][1] <= cutoff:
-                release_local_proxy(self._retired.pop(0)[0])
+            cutoff = time.monotonic() - _RETIRED_GRACE
+            while self._retired and self._retired[0][2] <= cutoff:
+                release_local_proxy(self._retired.pop(0)[1])
+            self._rearm()
+
+    def _rearm(self) -> None:
+        """Make sure the reaper wakes this strategy at its next deadline.
+
+        At most one wake-up is live per strategy: a later one is left to the
+        pending wake, which re-arms; an earlier one supersedes it.
+        """
+        with self._state:
+            deadlines = [
+                created_at + session_ttl
+                for session_id, (_, created_at, session_ttl) in self._sessions.items()
+                if session_ttl is not None and session_id in self._local
+            ]
+            if self._retired:
+                deadlines.append(self._retired[0][2] + _RETIRED_GRACE)
+            if not deadlines:
+                return
+            deadline = min(deadlines)
+            if self._wake_at is not None and self._wake_at <= deadline:
+                return
+            self._wake_at = deadline
+            self._wake_gen += 1
+            _reaper.schedule(deadline + 0.05, self, self._wake_gen)
+
+    def _wake(self, generation: int) -> None:
+        with self._state:
+            if generation != self._wake_gen:
+                return  # superseded by an earlier wake-up
+            self._wake_at = None
+            self._expire()
 
     def get_session_proxy(self, session_id: str) -> ProxyConfig | None:
         """Return the pinned proxy for an existing, unexpired session, else None."""
@@ -437,14 +476,14 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         if existing is None:
             return None
         proxy, created_at, session_ttl = existing
-        if session_ttl is not None and (time.time() - created_at) >= session_ttl:
+        if session_ttl is not None and (time.monotonic() - created_at) >= session_ttl:
             return None
         return proxy
 
     def get_active_sessions(self) -> dict[str, ProxyConfig]:
         """Map every unexpired sticky session id to its pinned proxy."""
         self._expire()
-        now = time.time()
+        now = time.monotonic()
         active: dict[str, ProxyConfig] = {}
         with self._state:
             sessions = list(self._sessions.items())
@@ -454,7 +493,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         return active
 
 
-def _release_all(rotating: list[str], local: dict[str, str], retired: list[tuple[str, float]]) -> None:
+def _release_all(rotating: list[str], local: dict[str, str], retired: list[tuple[str, str, float]]) -> None:
     # Module-level, so the finalizer holds no reference to the strategy itself.
     for server in rotating:
         release_local_proxy(server)
@@ -462,7 +501,7 @@ def _release_all(rotating: list[str], local: dict[str, str], retired: list[tuple
     for server in local.values():
         release_local_proxy(server)
     local.clear()
-    for server, _ in retired:
+    for _, server, _ in retired:
         release_local_proxy(server)
     retired.clear()
 

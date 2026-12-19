@@ -96,7 +96,7 @@ async def test_expired_session_forwarder_outlives_the_session_for_the_grace_peri
     strat = _strategy()
     old = await strat.get_proxy_for_session("s", ttl=1)
     proxy, _created, ttl = strat._sessions["s"]
-    strat._sessions["s"] = (proxy, 0.0, ttl)  # lapse it
+    strat._sessions["s"] = (proxy, -1e12, ttl)  # lapse it
 
     new = await strat.get_proxy_for_session("s", ttl=1)
     assert new.server != old.server
@@ -114,7 +114,7 @@ async def test_lapsed_session_nobody_asks_for_again_is_released_on_any_call(monk
     strat = _strategy()
     old = await strat.get_proxy_for_session("job-1", ttl=60)
     proxy, _created, ttl = strat._sessions["job-1"]
-    strat._sessions["job-1"] = (proxy, 0.0, ttl)  # lapse it
+    strat._sessions["job-1"] = (proxy, -1e12, ttl)  # lapse it
 
     assert strat.get_active_sessions() == {}
     assert not _is_listening(old.server)
@@ -242,3 +242,27 @@ def test_release_proxy_config_stops_a_standalone_forwarder(monkeypatch):
 
     monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
     release_proxy_config(proxyhat_proxy_config(username="ph-1", password="secret"))  # gateway config: no-op
+
+
+@pytest.mark.asyncio
+async def test_release_after_expiry_stops_the_retired_forwarder():
+    strat = _strategy()
+    old = await strat.get_proxy_for_session("s", ttl=60)
+    proxy, _created, ttl = strat._sessions["s"]
+    strat._sessions["s"] = (proxy, -1e12, ttl)  # lapse it
+    strat._expire()  # what the reaper does: retire, keep listening for the grace
+    assert _is_listening(old.server)
+
+    await strat.release_session("s")
+    assert not _is_listening(old.server)
+
+
+@pytest.mark.asyncio
+async def test_one_pending_wake_up_per_strategy():
+    strat = _strategy()
+    for i in range(20):
+        sid = f"s{i}"
+        await strat.get_proxy_for_session(sid, ttl=3600)
+        await strat.release_session(sid)
+    pending = [entry for entry in strategy_mod._reaper._heap if entry[2]() is strat]
+    assert len(pending) == 1
