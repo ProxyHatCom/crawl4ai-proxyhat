@@ -99,12 +99,14 @@ async def test_expired_session_forwarder_outlives_the_session_for_the_grace_peri
     old = await strat.get_proxy_for_session("s", ttl=1)
     proxy, _created, ttl = strat._sessions["s"]
     strat._sessions["s"] = (proxy, -1e12, ttl)  # lapse it
+    strat._next_due = 0.0  # its deadline has come
 
     new = await strat.get_proxy_for_session("s", ttl=1)
     assert new.server != old.server
     assert _is_listening(old.server)  # a page may still be loading through it
 
     monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 0.0)
+    strat._next_due = 0.0
     await strat.get_proxy_for_session("other")
     assert not _is_listening(old.server)
     assert _is_listening(new.server)
@@ -117,6 +119,7 @@ async def test_lapsed_session_nobody_asks_for_again_is_released_on_any_call(monk
     old = await strat.get_proxy_for_session("job-1", ttl=60)
     proxy, _created, ttl = strat._sessions["job-1"]
     strat._sessions["job-1"] = (proxy, -1e12, ttl)  # lapse it
+    strat._next_due = 0.0  # its deadline has come
 
     assert strat.get_active_sessions() == {}
     assert not _is_listening(old.server)
@@ -252,6 +255,7 @@ async def test_release_after_expiry_stops_the_retired_forwarder():
     old = await strat.get_proxy_for_session("s", ttl=60)
     proxy, _created, ttl = strat._sessions["s"]
     strat._sessions["s"] = (proxy, -1e12, ttl)  # lapse it
+    strat._next_due = 0.0  # its deadline has come
     strat._expire()  # what the reaper does: retire, keep listening for the grace
     assert _is_listening(old.server)
 
@@ -287,6 +291,7 @@ async def test_a_longer_ttl_later_does_not_extend_a_lapsed_pin():
     assert second.server != first.server
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 @pytest.mark.asyncio
 async def test_a_forked_child_starts_its_own_forwarders():
     strat = _strategy(country="us")
@@ -307,3 +312,33 @@ async def test_a_forked_child_starts_its_own_forwarders():
     with os.fdopen(read_fd, "rb") as pipe:
         assert pipe.read() == b"ok"
     assert _is_listening(parent)
+
+
+@pytest.mark.asyncio
+async def test_a_non_positive_ttl_session_is_already_lapsed(monkeypatch):
+    monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
+    strat = _strategy()
+    first = await strat.get_proxy_for_session("s", ttl=0)
+    assert strat.get_session_proxy("s") is None
+    assert strat.get_active_sessions() == {}
+    second = await strat.get_proxy_for_session("s")
+    assert second.username != first.username  # a fresh pin, as in 0.2
+
+
+@pytest.mark.asyncio
+async def test_allocating_sessions_does_not_sweep_before_a_deadline(monkeypatch):
+    monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
+    strat = _strategy()
+    scans = []
+
+    class _Counting(dict):
+        def items(self):
+            scans.append(1)
+            return super().items()
+
+    strat._sessions = _Counting()
+    for i in range(50):
+        await strat.get_proxy_for_session(f"s{i}", ttl=60)
+    await strat.get_next_proxy()
+    assert scans == []
+    assert strat._next_due - time.monotonic() == pytest.approx(60, abs=5)

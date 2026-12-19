@@ -117,6 +117,7 @@ class TestSticky:
         # Force expiry by rewinding the stored creation time.
         proxy, _created, ttl = strategy._sessions["s"]
         strategy._sessions["s"] = (proxy, -1e12, ttl)
+        strategy._next_due = 0.0
         assert strategy.get_session_proxy("s") is None
         assert strategy.get_active_sessions() == {}
         second = await strategy.get_proxy_for_session("s", ttl=1)

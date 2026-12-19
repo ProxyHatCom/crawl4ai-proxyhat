@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import itertools
+import math
 import os
 import re
 import threading
@@ -278,6 +279,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._retired: list[tuple[str, str, float]] = []
         # the one reaper wake-up this strategy waits for: (deadline, generation)
         self._wake_at: float | None = None
+        # Earliest moment any session lapses or a retired forwarder's grace ends:
+        # until then a sweep has nothing to do and is skipped.
+        self._next_due = math.inf
         self._wake_gen = 0
         self._lock: asyncio.Lock | None = None
         # Guards the bookkeeping above against the reaper thread.
@@ -305,6 +309,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._rotating = []
         self._retired = []
         self._wake_at = None
+        self._next_due = math.inf
         self._finalizer = self._new_finalizer()
 
     def _track(self) -> None:
@@ -418,13 +423,19 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                         sticky=token,
                     )
                 )
-                # Expire locally when the gateway does: the TTL in the login.
-                lifetime = _duration_seconds(token) or _duration_seconds(DEFAULT_STICKY_TTL)
-                self._sessions[session_id] = (proxy, time.monotonic(), lifetime)
+                # Expire locally when the gateway does: the TTL in the login. An
+                # explicit ttl <= 0 still means "already lapsed", as in 0.2.
+                if ttl is not None and ttl <= 0:
+                    lifetime = ttl
+                else:
+                    lifetime = _duration_seconds(token) or _duration_seconds(DEFAULT_STICKY_TTL)
+                created_at = time.monotonic()
+                self._sessions[session_id] = (proxy, created_at, lifetime)
+                self._next_due = min(self._next_due, created_at + lifetime)
                 if local is not None:
                     self._track()
                     self._local[session_id] = local
-                    self._rearm()
+                    self._schedule(created_at + lifetime)
                 return proxy
 
     async def release_session(self, session_id: str) -> None:
@@ -449,7 +460,10 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
             if grace:
                 # The session lapsed, nobody released it: a page may still be loading
                 # through it, and closing the forwarder would cut it off.
-                self._retired.append((session_id, local, time.monotonic()))
+                retired_at = time.monotonic()
+                self._retired.append((session_id, local, retired_at))
+                self._next_due = min(self._next_due, retired_at + _RETIRED_GRACE)
+                self._schedule(retired_at + _RETIRED_GRACE)
             else:
                 release_local_proxy(local)
 
@@ -457,35 +471,43 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         """Retire forwarders of lapsed sessions and release retired ones past the grace.
 
         Runs on every call into the strategy and from a timer, so listeners of
-        sessions nobody asks for again do not pile up.
+        sessions nobody asks for again do not pile up. Until the earliest deadline
+        it returns at once, so allocating sessions stays O(1).
         """
         with self._state:
             now = time.monotonic()
+            if now < self._next_due:
+                return
+            next_due = wake = math.inf
             for session_id, (_, created_at, session_ttl) in list(self._sessions.items()):
-                if session_ttl is not None and (now - created_at) >= session_ttl:
+                if session_ttl is None:
+                    continue
+                deadline = created_at + session_ttl
+                if now >= deadline:
                     self._drop(session_id, grace=True)
-            cutoff = time.monotonic() - _RETIRED_GRACE
+                    continue
+                next_due = min(next_due, deadline)
+                if session_id in self._local:
+                    wake = min(wake, deadline)
+            cutoff = time.monotonic() - _RETIRED_GRACE  # after retiring: a zero grace ends now
             while self._retired and self._retired[0][2] <= cutoff:
                 release_local_proxy(self._retired.pop(0)[1])
-            self._rearm()
+            if self._retired:
+                grace_end = self._retired[0][2] + _RETIRED_GRACE
+                next_due = min(next_due, grace_end)
+                wake = min(wake, grace_end)
+            self._next_due = next_due
+            self._schedule(wake)
 
-    def _rearm(self) -> None:
-        """Make sure the reaper wakes this strategy at its next deadline.
+    def _schedule(self, deadline: float) -> None:
+        """Make sure the reaper wakes this strategy by ``deadline``.
 
         At most one wake-up is live per strategy: a later one is left to the
-        pending wake, which re-arms; an earlier one supersedes it.
+        pending wake, whose sweep re-arms; an earlier one supersedes it.
         """
+        if deadline == math.inf:
+            return
         with self._state:
-            deadlines = [
-                created_at + session_ttl
-                for session_id, (_, created_at, session_ttl) in self._sessions.items()
-                if session_ttl is not None and session_id in self._local
-            ]
-            if self._retired:
-                deadlines.append(self._retired[0][2] + _RETIRED_GRACE)
-            if not deadlines:
-                return
-            deadline = min(deadlines)
             if self._wake_at is not None and self._wake_at <= deadline:
                 return
             self._wake_at = deadline
