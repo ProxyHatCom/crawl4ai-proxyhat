@@ -4,6 +4,13 @@ from crawl4ai_proxyhat import ProxyHatRotationStrategy, proxyhat_proxy_config
 from crawl4ai_proxyhat.strategy import _ttl_token
 
 
+@pytest.fixture(autouse=True)
+def _gateway_login_in_config(monkeypatch):
+    # These tests read the gateway login off the config; test_local_forwarder.py
+    # covers the default, where the browser gets a local forwarder instead.
+    monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
+
+
 def make_strategy(**kwargs):
     return ProxyHatRotationStrategy("ph-1", "secret", **kwargs)
 

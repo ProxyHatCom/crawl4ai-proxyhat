@@ -94,7 +94,7 @@ The same knobs (`country`, `region`, `city`, `filter`, plus `sticky`) are accept
 
 Crawl4AI picks a proxy per request from the `CrawlerRunConfig` you pass to `arun` / `arun_many`:
 
-- **Rotating (default).** With no `proxy_session_id`, Crawl4AI calls `get_next_proxy()`. We return a ProxyHat gateway `ProxyConfig` with a stable targeting username and **no** sticky token, so the gateway hands out a **fresh residential IP** for each new browser context.
+- **Rotating (default).** With no `proxy_session_id`, Crawl4AI calls `get_next_proxy()`. We return a `ProxyConfig` for a stable targeting username and **no** sticky token, so the gateway hands out a **fresh residential IP** for each new browser context.
 - **Sticky (pinned IP).** Set a `proxy_session_id` and Crawl4AI calls `get_proxy_for_session(session_id, ttl)`. The first call mints one ProxyHat sticky session (a `-sid-…-ttl-…` gateway username) and caches it, so **every request sharing that session id exits from the same IP** until the TTL lapses or you release the session. Crawl4AI's `proxy_session_ttl` (seconds) maps to ProxyHat's sticky TTL; without one, `sticky_ttl` applies.
 
 ```python
@@ -107,6 +107,14 @@ run_config = CrawlerRunConfig(
 ```
 
 Targeting and stickiness are both expressed in the gateway *username* using ProxyHat's targeting grammar (built by the official [`proxyhat`](https://pypi.org/project/proxyhat/) SDK); the sub-user password and gateway host/port stay constant. A single ProxyHat gateway fronts the whole residential pool, so there is no external proxy list to round-robin over — `add_proxies()` is a no-op kept for interface compatibility.
+
+## Google, YouTube and the local forwarder
+
+Chromium hangs Google and YouTube navigations when the browser library answers the proxy's password challenge itself ([microsoft/playwright#40194](https://github.com/microsoft/playwright/issues/40194)), and Crawl4AI does exactly that with a username and password in `ProxyConfig`. So the configs this package returns point at a **local forwarder**: `http://127.0.0.1:<port>`, with no password, run by the [`proxyhat`](https://pypi.org/project/proxyhat/) SDK in a background thread of your process. It adds the gateway login on the way out, so the browser never sees a password challenge. HTTP and SOCKS5 (`protocol="socks5"`) gateways both work this way.
+
+- One forwarder per gateway login: a strategy's rotating mode keeps one for its lifetime, each sticky session gets its own, and `release_session()` stops it. An expired session's forwarder stays up 5 more minutes for pages still loading through it. `proxyhat_proxy_config()` forwarders run until the process exits.
+- The forwarder has no password, so any process on the machine can send traffic through it on your account while it runs. On a shared machine or CI runner, keep crawls short-lived.
+- The browser must reach this machine's `127.0.0.1`. For a browser in another container or on another host (`cdp_url`, a remote browser service), set `PROXYHAT_LOCAL_FORWARDER=0`: the configs then carry the gateway and its login, as in 0.2.
 
 ## Parallel use
 

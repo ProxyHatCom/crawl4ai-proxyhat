@@ -14,6 +14,13 @@ A single ProxyHat gateway fronts the whole residential pool, so there is no
 list of proxies to round-robin over; rotation and pinning are both expressed in
 the gateway username's targeting grammar (built by the official ``proxyhat``
 SDK).
+
+The browser gets a local forwarder (``http://127.0.0.1:<port>``, no password)
+that adds the gateway login on the way out. Chromium hangs Google and YouTube
+navigations when the browser answers the proxy's auth challenge itself
+(microsoft/playwright#40194); with no challenge to answer, it does not.
+``PROXYHAT_LOCAL_FORWARDER=0`` hands the gateway and its login to the browser
+directly, for a browser that cannot reach this machine's 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ from proxyhat import (
     build_proxy_username,
 )
 from proxyhat.connection import ProxyProtocol
+from proxyhat.forwarder import acquire_local_proxy, local_forwarder_enabled, release_local_proxy
 
 from crawl4ai_proxyhat._compat import ProxyConfig, ProxyRotationStrategy
 from crawl4ai_proxyhat._resolve import require_region_for_city, resolve_credentials
@@ -50,6 +58,10 @@ def _ttl_token(ttl: int | None) -> str | None:
     return f"{ttl}s"
 
 
+#: Seconds an expired session's forwarder stays up for crawls still using it.
+_RETIRED_GRACE = 300.0
+
+
 def _gateway_server(protocol: ProxyProtocol) -> str:
     port = PROXYHAT_PORT_SOCKS5 if protocol == "socks5" else PROXYHAT_PORT_HTTP
     return f"{protocol}://{PROXYHAT_GATEWAY}:{port}"
@@ -63,10 +75,11 @@ def _build_proxy_config(
     targeting: dict,
     sticky: bool | str | None = None,
 ) -> ProxyConfig:
-    """Build a Crawl4AI ``ProxyConfig`` pointed at the ProxyHat gateway.
+    """Build a Crawl4AI ``ProxyConfig`` with the gateway login in it.
 
     Targeting and stickiness live in the gateway *username*; the sub-user
-    password and gateway host/port are constant.
+    password and gateway host/port are constant. :func:`_for_browser` turns it
+    into the config handed to Crawl4AI.
     """
     require_region_for_city(targeting.get("region"), targeting.get("city"))
     user = build_proxy_username(
@@ -78,6 +91,19 @@ def _build_proxy_config(
         sticky=sticky,
     )
     return ProxyConfig(server=_gateway_server(protocol), username=user, password=password)
+
+
+def _for_browser(gateway: ProxyConfig) -> tuple[ProxyConfig, str | None]:
+    """Return the config to give Crawl4AI and the local forwarder it holds, if any.
+
+    The forwarder is shared by every config with the same gateway login and
+    counts references; hand the returned server to ``release_local_proxy``
+    once nothing uses it.
+    """
+    if not local_forwarder_enabled():
+        return gateway, None
+    local = acquire_local_proxy(gateway.server, gateway.username, gateway.password)
+    return ProxyConfig(server=local), local
 
 
 def proxyhat_proxy_config(
@@ -101,6 +127,9 @@ def proxyhat_proxy_config(
     ``CrawlerRunConfig(proxy_config=...)``. Rotating by default; set
     ``sticky=True`` (or a TTL string like ``"30m"``) to pin one residential IP.
 
+    The config points at a local forwarder (see the module docstring), which
+    runs until the process exits; calls with the same targeting share one.
+
     ```python
     from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
     from crawl4ai_proxyhat import proxyhat_proxy_config
@@ -115,7 +144,8 @@ def proxyhat_proxy_config(
         api_key=api_key, username=username, password=password, sub_user=sub_user, base_url=base_url
     )
     targeting = {"country": country, "region": region, "city": city, "filter": filter}
-    return _build_proxy_config(resolved_user, resolved_pass, protocol=protocol, targeting=targeting, sticky=sticky)
+    gateway = _build_proxy_config(resolved_user, resolved_pass, protocol=protocol, targeting=targeting, sticky=sticky)
+    return _for_browser(gateway)[0]
 
 
 class ProxyHatRotationStrategy(ProxyRotationStrategy):
@@ -163,6 +193,12 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._sticky_ttl = sticky_ttl
         # session_id -> (proxy, created_at_epoch, ttl_seconds | None)
         self._sessions: dict[str, tuple[ProxyConfig, float, int | None]] = {}
+        # session_id -> the local forwarder its proxy points at
+        self._local: dict[str, str] = {}
+        # the rotating login's local forwarder, taken on first use and kept
+        self._rotating_local: str | None = None
+        # forwarders of expired sessions, kept a while for crawls still on them
+        self._retired: list[tuple[str, float]] = []
         self._lock: asyncio.Lock | None = None
 
     @classmethod
@@ -206,7 +242,16 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
 
     async def get_next_proxy(self) -> ProxyConfig | None:
         """Rotating: a fresh residential IP for the next browser context."""
-        return _build_proxy_config(self._username, self._password, protocol=self._protocol, targeting=self._targeting)
+        gateway = _build_proxy_config(
+            self._username, self._password, protocol=self._protocol, targeting=self._targeting
+        )
+        if not local_forwarder_enabled():
+            return gateway
+        if self._rotating_local is None:
+            # One forwarder for the strategy's lifetime: the login never changes,
+            # and the gateway picks a new exit IP for every connection through it.
+            self._rotating_local = _for_browser(gateway)[1]
+        return ProxyConfig(server=self._rotating_local)
 
     def add_proxies(self, proxies) -> None:
         """No-op: a single ProxyHat gateway fronts the whole pool, so there is
@@ -226,23 +271,45 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                 effective_ttl = ttl if ttl is not None else session_ttl
                 if effective_ttl is None or (time.time() - created_at) < effective_ttl:
                     return proxy
-                del self._sessions[session_id]
+                self._drop(session_id, grace=True)
+            self._sweep_retired()
 
             token = _ttl_token(ttl) or self._sticky_ttl
-            proxy = _build_proxy_config(
-                self._username,
-                self._password,
-                protocol=self._protocol,
-                targeting=self._targeting,
-                sticky=token,
+            proxy, local = _for_browser(
+                _build_proxy_config(
+                    self._username,
+                    self._password,
+                    protocol=self._protocol,
+                    targeting=self._targeting,
+                    sticky=token,
+                )
             )
             self._sessions[session_id] = (proxy, time.time(), ttl)
+            if local is not None:
+                self._local[session_id] = local
             return proxy
 
     async def release_session(self, session_id: str) -> None:
-        """Drop a sticky session so its IP is no longer pinned."""
+        """Drop a sticky session so its IP is no longer pinned, and stop its forwarder."""
         async with self._session_lock():
-            self._sessions.pop(session_id, None)
+            self._drop(session_id)
+
+    def _drop(self, session_id: str, *, grace: bool = False) -> None:
+        self._sessions.pop(session_id, None)
+        local = self._local.pop(session_id, None)
+        if local is None:
+            return
+        if grace:
+            # The session lapsed, nobody released it: a page may still be loading
+            # through it, and closing the forwarder would cut it off.
+            self._retired.append((local, time.time()))
+        else:
+            release_local_proxy(local)
+
+    def _sweep_retired(self) -> None:
+        cutoff = time.time() - _RETIRED_GRACE
+        while self._retired and self._retired[0][1] < cutoff:
+            release_local_proxy(self._retired.pop(0)[0])
 
     def get_session_proxy(self, session_id: str) -> ProxyConfig | None:
         """Return the pinned proxy for an existing, unexpired session, else None."""

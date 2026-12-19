@@ -1,0 +1,144 @@
+"""The browser gets a local forwarder that adds the gateway login (microsoft/playwright#40194)."""
+
+import asyncio
+import base64
+import socket
+import threading
+
+import pytest
+from proxyhat import forwarder
+
+from crawl4ai_proxyhat import ProxyHatRotationStrategy, proxyhat_proxy_config
+from crawl4ai_proxyhat import strategy as strategy_mod
+
+
+@pytest.fixture(autouse=True)
+def _forwarder_on(monkeypatch):
+    monkeypatch.delenv("PROXYHAT_LOCAL_FORWARDER", raising=False)
+    yield
+    with forwarder._shared_lock:
+        leftovers = [fwd for fwd, _ in forwarder._shared.values()]
+        forwarder._shared.clear()
+    for fwd in leftovers:
+        fwd.close()
+
+
+def _login_of(local: str) -> str:
+    for upstream, (fwd, _refs) in forwarder._shared.items():
+        if fwd.server == local:
+            return upstream.username
+    raise AssertionError(f"no forwarder at {local}")
+
+
+def _refs_of(local: str) -> int:
+    return next(refs for fwd, refs in forwarder._shared.values() if fwd.server == local)
+
+
+def _is_listening(local: str) -> bool:
+    port = int(local.rsplit(":", 1)[1])
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+def _strategy(**kwargs):
+    return ProxyHatRotationStrategy("ph-1", "secret", **kwargs)
+
+
+def test_config_points_at_a_local_forwarder_without_a_password():
+    cfg = proxyhat_proxy_config(username="ph-1", password="secret", country="us")
+    assert cfg.server.startswith("http://127.0.0.1:")
+    assert not cfg.username
+    assert not cfg.password
+    assert _login_of(cfg.server) == "ph-1-country-us"
+
+
+def test_forwarder_off_hands_the_gateway_login_to_the_browser(monkeypatch):
+    monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
+    cfg = proxyhat_proxy_config(username="ph-1", password="secret", country="us")
+    assert cfg.server == "http://gate.proxyhat.com:8080"
+    assert cfg.username == "ph-1-country-us"
+    assert forwarder._shared == {}
+
+
+@pytest.mark.asyncio
+async def test_rotating_takes_one_forwarder_for_the_strategy():
+    strat = _strategy(country="us")
+    first = await strat.get_next_proxy()
+    second = await strat.get_next_proxy()
+    assert first.server == second.server
+    assert first is not second
+    assert _refs_of(first.server) == 1
+    assert _login_of(first.server) == "ph-1-country-us"
+
+
+@pytest.mark.asyncio
+async def test_each_session_gets_its_own_forwarder_and_release_stops_it():
+    strat = _strategy()
+    a = await strat.get_proxy_for_session("a")
+    b = await strat.get_proxy_for_session("b")
+    assert a.server != b.server
+    assert "-sid-" in _login_of(a.server)
+    assert (await strat.get_proxy_for_session("a")) is a
+    assert _refs_of(a.server) == 1
+
+    await strat.release_session("a")
+    assert not _is_listening(a.server)
+    assert _is_listening(b.server)
+
+
+@pytest.mark.asyncio
+async def test_expired_session_forwarder_outlives_the_session_for_the_grace_period(monkeypatch):
+    strat = _strategy()
+    old = await strat.get_proxy_for_session("s", ttl=1)
+    proxy, _created, ttl = strat._sessions["s"]
+    strat._sessions["s"] = (proxy, 0.0, ttl)  # lapse it
+
+    new = await strat.get_proxy_for_session("s", ttl=1)
+    assert new.server != old.server
+    assert _is_listening(old.server)  # a page may still be loading through it
+
+    monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 0.0)
+    await strat.get_proxy_for_session("other")
+    assert not _is_listening(old.server)
+    assert _is_listening(new.server)
+
+
+class _FakeGateway:
+    """Accepts one CONNECT, records it, answers 200 and echoes the tunnel."""
+
+    def __init__(self):
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.request = b""
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        conn, _ = self.sock.accept()
+        with conn:
+            while b"\r\n\r\n" not in self.request:
+                self.request += conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            conn.sendall(conn.recv(4096))
+
+
+@pytest.mark.asyncio
+async def test_sticky_login_reaches_the_gateway(monkeypatch):
+    gate = _FakeGateway()
+    monkeypatch.setattr(strategy_mod, "_gateway_server", lambda protocol: f"http://127.0.0.1:{gate.port}")
+    cfg = await _strategy(country="de").get_proxy_for_session("s", ttl=1800)
+
+    port = int(cfg.server.rsplit(":", 1)[1])
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    assert (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)).startswith(b"HTTP/1.1 200")
+    writer.write(b"ping")
+    assert await asyncio.wait_for(reader.readexactly(4), 5) == b"ping"
+    writer.close()
+
+    auth = next(line for line in gate.request.split(b"\r\n") if line.lower().startswith(b"proxy-authorization:"))
+    user, _, password = base64.b64decode(auth.split()[-1]).decode().partition(":")
+    assert user.startswith("ph-1-country-de-sid-") and user.endswith("-ttl-30m")
+    assert password == "secret"
