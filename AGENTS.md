@@ -15,6 +15,7 @@ Username grammar: `<user>-country-<cc>[-region-<r>][-city-<c>][-sid-<hex>-ttl-<d
 - `city` only works together with `region` (e.g. `region="california", city="los_angeles"`); this package raises `ValueError` otherwise.
 - One sticky `sid` per worker/parallel client: a single sid saturates at about 4-5 parallel tunnels. Use rotating mode (no sid) for bulk work.
 - Sub-user auto-pick uses only `lifecycle_status == "active"`; `traffic_limit == 0` on a limited sub-user means no traffic, not unlimited.
+- The configs point at a local forwarder on `127.0.0.1` (no password; it adds the gateway login), because Playwright's own proxy auth hangs Google/YouTube. A browser that cannot reach this machine's 127.0.0.1 needs `PROXYHAT_LOCAL_FORWARDER=0`.
 - Never print or commit API keys or proxy passwords.
 
 ## Develop
