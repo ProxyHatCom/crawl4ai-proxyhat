@@ -5,11 +5,12 @@ import base64
 import gc
 import socket
 import threading
+import time
 
 import pytest
 from proxyhat import forwarder
 
-from crawl4ai_proxyhat import ProxyHatRotationStrategy, proxyhat_proxy_config
+from crawl4ai_proxyhat import ProxyHatRotationStrategy, proxyhat_proxy_config, release_proxy_config
 from crawl4ai_proxyhat import strategy as strategy_mod
 
 
@@ -204,3 +205,40 @@ async def test_sticky_login_reaches_the_gateway(monkeypatch):
     user, _, password = base64.b64decode(auth.split()[-1]).decode().partition(":")
     assert user.startswith("ph-1-country-de-sid-") and user.endswith("-ttl-30m")
     assert password == "secret"
+
+
+def test_default_ttl_session_expires_with_the_gateway_pin(monkeypatch):
+    monkeypatch.setattr(strategy_mod, "_RETIRED_GRACE", 0.1)
+    strat = _strategy(sticky_ttl="1s")
+    # asyncio.run closes its loop at once: expiry must not depend on it
+    cfg = asyncio.run(strat.get_proxy_for_session("job-1"))
+    assert strat._sessions["job-1"][2] == 1
+    assert _is_listening(cfg.server)
+    time.sleep(1.6)
+    assert not _is_listening(cfg.server)
+    assert strat._sessions == {}
+
+
+def test_duration_seconds():
+    assert strategy_mod._duration_seconds("30m") == 1800
+    assert strategy_mod._duration_seconds("1h30m") == 5400
+    assert strategy_mod._duration_seconds("45s") == 45
+    assert strategy_mod._duration_seconds("0m") is None
+    assert strategy_mod._duration_seconds("soon") is None
+
+
+def test_release_proxy_config_stops_a_standalone_forwarder(monkeypatch):
+    sticky = proxyhat_proxy_config(username="ph-1", password="secret", sticky=True)
+    rotating = proxyhat_proxy_config(username="ph-1", password="secret", country="us")
+    shared = proxyhat_proxy_config(username="ph-1", password="secret", country="us")
+    assert shared.server == rotating.server
+
+    release_proxy_config(sticky)
+    assert not _is_listening(sticky.server)
+    release_proxy_config(rotating)
+    assert _is_listening(shared.server)  # one reference left
+    release_proxy_config(shared)
+    assert not _is_listening(shared.server)
+
+    monkeypatch.setenv("PROXYHAT_LOCAL_FORWARDER", "0")
+    release_proxy_config(proxyhat_proxy_config(username="ph-1", password="secret"))  # gateway config: no-op

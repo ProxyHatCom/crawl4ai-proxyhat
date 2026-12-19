@@ -26,6 +26,10 @@ directly, for a browser that cannot reach this machine's 127.0.0.1.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
+import re
+import threading
 import time
 import weakref
 
@@ -61,6 +65,58 @@ def _ttl_token(ttl: int | None) -> str | None:
 
 #: Seconds an expired session's forwarder stays up for crawls still using it.
 _RETIRED_GRACE = 300.0
+
+_DURATION = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+
+
+def _duration_seconds(duration: str) -> int | None:
+    """``"30m" -> 1800``, ``"1h30m" -> 5400``; None for anything else."""
+    match = _DURATION.fullmatch(duration.strip().lower())
+    if match is None:
+        return None
+    hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    total = hours * 3600 + minutes * 60 + seconds
+    return total or None
+
+
+class _Reaper:
+    """One daemon thread that runs strategies' expiry at their deadlines.
+
+    Lives outside any asyncio loop, like the forwarders it stops, so a loop
+    that closes (``asyncio.run`` returning) does not drop the cleanup. It holds
+    strategies only weakly.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._heap: list[tuple[float, int, weakref.ref]] = []
+        self._seq = itertools.count()
+        self._thread: threading.Thread | None = None
+
+    def schedule(self, delay: float, strategy: ProxyHatRotationStrategy) -> None:
+        with self._cond:
+            heapq.heappush(self._heap, (time.monotonic() + delay, next(self._seq), weakref.ref(strategy)))
+            if self._thread is None or not self._thread.is_alive():  # also after a fork
+                self._thread = threading.Thread(target=self._run, name="crawl4ai-proxyhat-reaper", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._heap or self._heap[0][0] > time.monotonic():
+                    self._cond.wait(self._heap[0][0] - time.monotonic() if self._heap else None)
+                ref = heapq.heappop(self._heap)[2]
+            strategy = ref()
+            if strategy is not None:
+                try:
+                    strategy._expire()
+                except Exception:  # noqa: BLE001 - the reaper must outlive one bad sweep
+                    pass
+            del strategy
+
+
+_reaper = _Reaper()
 
 
 def _gateway_server(protocol: ProxyProtocol) -> str:
@@ -129,7 +185,9 @@ def proxyhat_proxy_config(
     ``sticky=True`` (or a TTL string like ``"30m"``) to pin one residential IP.
 
     The config points at a local forwarder (see the module docstring), which
-    runs until the process exits; calls with the same targeting share one.
+    runs until the process exits or :func:`release_proxy_config` is called;
+    calls with the same targeting share one. Every sticky call starts its own,
+    so release sticky configs you are done with in a long-running process.
 
     ```python
     from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
@@ -147,6 +205,16 @@ def proxyhat_proxy_config(
     targeting = {"country": country, "region": region, "city": city, "filter": filter}
     gateway = _build_proxy_config(resolved_user, resolved_pass, protocol=protocol, targeting=targeting, sticky=sticky)
     return _for_browser(gateway)[0]
+
+
+def release_proxy_config(config: ProxyConfig) -> None:
+    """Stop the local forwarder behind a :func:`proxyhat_proxy_config` result.
+
+    Call it once per config, after the browser using it is closed. A forwarder
+    shared by several configs (same targeting) stops when the last is released.
+    Configs that hold the gateway itself (forwarder off) are ignored.
+    """
+    release_local_proxy(config.server)
 
 
 class ProxyHatRotationStrategy(ProxyRotationStrategy):
@@ -202,6 +270,8 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         # forwarders of expired sessions, kept a while for crawls still on them
         self._retired: list[tuple[str, float]] = []
         self._lock: asyncio.Lock | None = None
+        # Guards the bookkeeping above against the reaper thread.
+        self._state = threading.RLock()
         # Drops every forwarder reference this strategy holds, once: on close()
         # or when the strategy is garbage-collected without one.
         self._finalizer = self._new_finalizer()
@@ -221,8 +291,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         dropped is cleaned up when it is garbage-collected. Forwarders shared
         with other strategies for the same login stay up until those let go.
         """
-        self._sessions.clear()
-        self._finalizer()
+        with self._state:
+            self._sessions.clear()
+            self._finalizer()
 
     async def aclose(self) -> None:
         """Async alias of :meth:`close`."""
@@ -275,12 +346,13 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._expire()
         if not local_forwarder_enabled():
             return gateway
-        if not self._rotating:
-            # One forwarder for the strategy's lifetime: the login never changes,
-            # and the gateway picks a new exit IP for every connection through it.
-            self._track()
-            self._rotating.append(_for_browser(gateway)[1])
-        return ProxyConfig(server=self._rotating[0])
+        with self._state:
+            if not self._rotating:
+                # One forwarder for the strategy's lifetime: the login never changes,
+                # and the gateway picks a new exit IP for every connection through it.
+                self._track()
+                self._rotating.append(_for_browser(gateway)[1])
+            return ProxyConfig(server=self._rotating[0])
 
     def add_proxies(self, proxies) -> None:
         """No-op: a single ProxyHat gateway fronts the whole pool, so there is
@@ -294,50 +366,55 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         session is released.
         """
         async with self._session_lock():
-            existing = self._sessions.get(session_id)
-            if existing is not None:
-                proxy, created_at, session_ttl = existing
-                effective_ttl = ttl if ttl is not None else session_ttl
-                if effective_ttl is None or (time.time() - created_at) < effective_ttl:
-                    return proxy
-                self._drop(session_id, grace=True)
-            self._expire()
+            with self._state:
+                existing = self._sessions.get(session_id)
+                if existing is not None:
+                    proxy, created_at, session_ttl = existing
+                    effective_ttl = ttl if ttl is not None else session_ttl
+                    if effective_ttl is None or (time.time() - created_at) < effective_ttl:
+                        return proxy
+                    self._drop(session_id, grace=True)
+                self._expire()
 
-            token = _ttl_token(ttl) or self._sticky_ttl
-            proxy, local = _for_browser(
-                _build_proxy_config(
-                    self._username,
-                    self._password,
-                    protocol=self._protocol,
-                    targeting=self._targeting,
-                    sticky=token,
+                token = _ttl_token(ttl) or self._sticky_ttl
+                proxy, local = _for_browser(
+                    _build_proxy_config(
+                        self._username,
+                        self._password,
+                        protocol=self._protocol,
+                        targeting=self._targeting,
+                        sticky=token,
+                    )
                 )
-            )
-            self._sessions[session_id] = (proxy, time.time(), ttl)
-            if local is not None:
-                self._track()
-                self._local[session_id] = local
-                if ttl is not None:
-                    self._schedule(ttl)
-            return proxy
+                # Expire locally when the gateway does: the TTL in the login.
+                lifetime = _duration_seconds(token)
+                self._sessions[session_id] = (proxy, time.time(), lifetime)
+                if local is not None:
+                    self._track()
+                    self._local[session_id] = local
+                    if lifetime is not None:
+                        _reaper.schedule(lifetime, self)
+                return proxy
 
     async def release_session(self, session_id: str) -> None:
         """Drop a sticky session so its IP is no longer pinned, and stop its forwarder."""
         async with self._session_lock():
-            self._drop(session_id)
+            with self._state:
+                self._drop(session_id)
 
     def _drop(self, session_id: str, *, grace: bool = False) -> None:
-        self._sessions.pop(session_id, None)
-        local = self._local.pop(session_id, None)
-        if local is None:
-            return
-        if grace:
-            # The session lapsed, nobody released it: a page may still be loading
-            # through it, and closing the forwarder would cut it off.
-            self._retired.append((local, time.time()))
-            self._schedule(_RETIRED_GRACE)
-        else:
-            release_local_proxy(local)
+        with self._state:
+            self._sessions.pop(session_id, None)
+            local = self._local.pop(session_id, None)
+            if local is None:
+                return
+            if grace:
+                # The session lapsed, nobody released it: a page may still be loading
+                # through it, and closing the forwarder would cut it off.
+                self._retired.append((local, time.time()))
+                _reaper.schedule(_RETIRED_GRACE, self)
+            else:
+                release_local_proxy(local)
 
     def _expire(self) -> None:
         """Retire forwarders of lapsed sessions and release retired ones past the grace.
@@ -345,29 +422,14 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         Runs on every call into the strategy and from a timer, so listeners of
         sessions nobody asks for again do not pile up.
         """
-        now = time.time()
-        for session_id, (_, created_at, session_ttl) in list(self._sessions.items()):
-            if session_ttl is not None and (now - created_at) >= session_ttl:
-                self._drop(session_id, grace=True)
-        cutoff = time.time() - _RETIRED_GRACE
-        while self._retired and self._retired[0][1] <= cutoff:
-            release_local_proxy(self._retired.pop(0)[0])
-
-    def _schedule(self, delay: float) -> None:
-        # Wake up after ``delay`` even if the crawler never calls again. The
-        # timer holds only a weak reference, so it never keeps the strategy alive.
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        ref = weakref.ref(self)
-
-        def fire() -> None:
-            strategy = ref()
-            if strategy is not None:
-                strategy._expire()
-
-        loop.call_later(delay + 0.05, fire)
+        with self._state:
+            now = time.time()
+            for session_id, (_, created_at, session_ttl) in list(self._sessions.items()):
+                if session_ttl is not None and (now - created_at) >= session_ttl:
+                    self._drop(session_id, grace=True)
+            cutoff = time.time() - _RETIRED_GRACE
+            while self._retired and self._retired[0][1] <= cutoff:
+                release_local_proxy(self._retired.pop(0)[0])
 
     def get_session_proxy(self, session_id: str) -> ProxyConfig | None:
         """Return the pinned proxy for an existing, unexpired session, else None."""
@@ -384,7 +446,9 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._expire()
         now = time.time()
         active: dict[str, ProxyConfig] = {}
-        for session_id, (proxy, created_at, session_ttl) in self._sessions.items():
+        with self._state:
+            sessions = list(self._sessions.items())
+        for session_id, (proxy, created_at, session_ttl) in sessions:
             if session_ttl is None or (now - created_at) < session_ttl:
                 active[session_id] = proxy
         return active
@@ -403,4 +467,4 @@ def _release_all(rotating: list[str], local: dict[str, str], retired: list[tuple
     retired.clear()
 
 
-__all__ = ["ProxyHatRotationStrategy", "proxyhat_proxy_config"]
+__all__ = ["ProxyHatRotationStrategy", "proxyhat_proxy_config", "release_proxy_config"]

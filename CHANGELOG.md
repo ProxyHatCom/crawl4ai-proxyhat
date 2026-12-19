@@ -10,10 +10,11 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ### Changed
 - Requires `proxyhat>=0.5,<0.6` (the forwarder).
 - **Breaking for remote browsers:** a browser in another container or on another host cannot reach `127.0.0.1`; set `PROXYHAT_LOCAL_FORWARDER=0` to get the 0.2 behaviour (gateway and login in the config).
-- `release_session()` also stops the session's forwarder; an expired session's forwarder stays up 5 more minutes, then stops on a timer.
+- `release_session()` also stops the session's forwarder; an expired session's forwarder stays up 5 more minutes, then stops on a timer (a background thread, so it also runs after `asyncio.run()` returns). A session with no TTL of its own now expires locally with `sticky_ttl`, as the gateway pin does.
 
 ### Added
 - `ProxyHatRotationStrategy.close()` / `aclose()` stop the strategy's forwarders; a dropped strategy releases them when garbage-collected.
+- `release_proxy_config(config)` stops the forwarder behind a `proxyhat_proxy_config()` result.
 
 ## [0.2.0] - 2026-12-16
 
