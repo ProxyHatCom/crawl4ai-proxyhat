@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import itertools
+import os
 import re
 import threading
 import time
@@ -39,7 +40,7 @@ from proxyhat import (
     PROXYHAT_PORT_SOCKS5,
     build_proxy_username,
 )
-from proxyhat.connection import ProxyProtocol
+from proxyhat.connection import DEFAULT_STICKY_TTL, ProxyProtocol
 from proxyhat.forwarder import acquire_local_proxy, local_forwarder_enabled, release_local_proxy
 
 from crawl4ai_proxyhat._compat import ProxyConfig, ProxyRotationStrategy
@@ -88,6 +89,9 @@ class _Reaper:
     """
 
     def __init__(self) -> None:
+        self._reset()
+
+    def _reset(self) -> None:
         self._cond = threading.Condition()
         self._heap: list[tuple[float, int, weakref.ref, int]] = []
         self._seq = itertools.count()
@@ -117,6 +121,8 @@ class _Reaper:
 
 
 _reaper = _Reaper()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reaper._reset)
 
 
 def _gateway_server(protocol: ProxyProtocol) -> str:
@@ -276,12 +282,30 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         self._lock: asyncio.Lock | None = None
         # Guards the bookkeeping above against the reaper thread.
         self._state = threading.RLock()
+        # Forwarders belong to the process that started them: a forked child
+        # starts with none (the SDK closes inherited listeners).
+        self._pid = os.getpid()
         # Drops every forwarder reference this strategy holds, once: on close()
         # or when the strategy is garbage-collected without one.
         self._finalizer = self._new_finalizer()
 
     def _new_finalizer(self) -> weakref.finalize:
         return weakref.finalize(self, _release_all, self._rotating, self._local, self._retired)
+
+    def _after_fork(self) -> None:
+        if self._pid == os.getpid():
+            return
+        # The parent's forwarders are not ours: forget them without releasing.
+        self._finalizer.detach()
+        self._pid = os.getpid()
+        self._state = threading.RLock()
+        self._lock = None
+        self._sessions = {}
+        self._local = {}
+        self._rotating = []
+        self._retired = []
+        self._wake_at = None
+        self._finalizer = self._new_finalizer()
 
     def _track(self) -> None:
         # A strategy reused after close() owns new references again.
@@ -295,6 +319,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         dropped is cleaned up when it is garbage-collected. Forwarders shared
         with other strategies for the same login stay up until those let go.
         """
+        self._after_fork()
         with self._state:
             self._sessions.clear()
             self._finalizer()
@@ -344,6 +369,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
 
     async def get_next_proxy(self) -> ProxyConfig | None:
         """Rotating: a fresh residential IP for the next browser context."""
+        self._after_fork()
         gateway = _build_proxy_config(
             self._username, self._password, protocol=self._protocol, targeting=self._targeting
         )
@@ -369,13 +395,15 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
         caches it; later calls reuse the same IP until the TTL lapses or the
         session is released.
         """
+        self._after_fork()
         async with self._session_lock():
             with self._state:
                 existing = self._sessions.get(session_id)
                 if existing is not None:
                     proxy, created_at, session_ttl = existing
-                    effective_ttl = ttl if ttl is not None else session_ttl
-                    if effective_ttl is None or (time.monotonic() - created_at) < effective_ttl:
+                    age = time.monotonic() - created_at
+                    # The gateway pin ends at its own TTL; a caller's ttl can only shorten it.
+                    if all(limit is None or age < limit for limit in (ttl, session_ttl)):
                         return proxy
                     self._drop(session_id, grace=True)
                 self._expire()
@@ -391,7 +419,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
                     )
                 )
                 # Expire locally when the gateway does: the TTL in the login.
-                lifetime = _duration_seconds(token)
+                lifetime = _duration_seconds(token) or _duration_seconds(DEFAULT_STICKY_TTL)
                 self._sessions[session_id] = (proxy, time.monotonic(), lifetime)
                 if local is not None:
                     self._track()
@@ -401,6 +429,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
 
     async def release_session(self, session_id: str) -> None:
         """Drop a sticky session so its IP is no longer pinned, and stop its forwarder."""
+        self._after_fork()
         async with self._session_lock():
             with self._state:
                 self._drop(session_id)
@@ -472,6 +501,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
 
     def get_session_proxy(self, session_id: str) -> ProxyConfig | None:
         """Return the pinned proxy for an existing, unexpired session, else None."""
+        self._after_fork()
         existing = self._sessions.get(session_id)
         if existing is None:
             return None
@@ -482,6 +512,7 @@ class ProxyHatRotationStrategy(ProxyRotationStrategy):
 
     def get_active_sessions(self) -> dict[str, ProxyConfig]:
         """Map every unexpired sticky session id to its pinned proxy."""
+        self._after_fork()
         self._expire()
         now = time.monotonic()
         active: dict[str, ProxyConfig] = {}

@@ -3,9 +3,11 @@
 import asyncio
 import base64
 import gc
+import os
 import socket
 import threading
 import time
+import warnings
 
 import pytest
 from proxyhat import forwarder
@@ -266,3 +268,42 @@ async def test_one_pending_wake_up_per_strategy():
         await strat.release_session(sid)
     pending = [entry for entry in strategy_mod._reaper._heap if entry[2]() is strat]
     assert len(pending) == 1
+
+
+def test_session_ttl_alias_expires_with_the_default_pin():
+    strat = _strategy(sticky_ttl="true")
+    asyncio.run(strat.get_proxy_for_session("s"))
+    assert strat._sessions["s"][2] == 1800
+    assert strat._wake_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_longer_ttl_later_does_not_extend_a_lapsed_pin():
+    strat = _strategy()
+    first = await strat.get_proxy_for_session("s", ttl=60)
+    proxy, _created, ttl = strat._sessions["s"]
+    strat._sessions["s"] = (proxy, time.monotonic() - 120, ttl)  # 2 min old, pinned for 1
+    second = await strat.get_proxy_for_session("s", ttl=3600)
+    assert second.server != first.server
+
+
+@pytest.mark.asyncio
+async def test_a_forked_child_starts_its_own_forwarders():
+    strat = _strategy(country="us")
+    parent = (await strat.get_next_proxy()).server
+    read_fd, write_fd = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads running
+        pid = os.fork()
+    if pid == 0:  # child
+        try:
+            child = asyncio.run(strat.get_next_proxy()).server
+            ok = child != parent and _is_listening(child) and _refs_of(child) == 1
+            os.write(write_fd, b"ok" if ok else f"bad {child} {parent}".encode())
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(pid, 0)
+    with os.fdopen(read_fd, "rb") as pipe:
+        assert pipe.read() == b"ok"
+    assert _is_listening(parent)
